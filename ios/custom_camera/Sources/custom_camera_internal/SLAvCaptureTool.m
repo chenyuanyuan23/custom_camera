@@ -192,8 +192,26 @@
     if (_previewLayer == nil) {
         _previewLayer = [AVCaptureVideoPreviewLayer layerWithSession:self.session];
         _previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+        [self applyPreviewOrientation];
     }
     return _previewLayer;
+}
+/// 30501：仅 Duo 内屏设预览层连接方向；非 Duo 什么都不做（保持系统默认）
+- (void)applyPreviewOrientation {
+    if (!self.duoInnerPosture) {
+        return;
+    }
+    AVCaptureConnection *conn = _previewLayer.connection;
+    if (conn == nil) {
+        NSLog(@"[30501] preview orient duoInner=1 SKIP conn=<nil>");
+        return;
+    }
+    if (!conn.isVideoOrientationSupported) {
+        NSLog(@"[30501] preview orient duoInner=1 SKIP conn=unsupported");
+        return;
+    }
+    conn.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
+    NSLog(@"[30501] preview orient duoInner=1 set=%ld", (long)conn.videoOrientation);
 }
 /// <#Description#>
 - (AVAssetWriterInput *)assetWriterVideoInput {
@@ -376,6 +394,7 @@
     captureConnection.videoOrientation = AVCaptureVideoOrientationPortrait;
     //提交新的输入对象
     [self.session commitConfiguration];
+    [self applyPreviewOrientation];
 }
 //拍照 输出图片
 - (BOOL)outputPhoto {
@@ -581,7 +600,12 @@
 - (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo error:(nullable NSError *)error API_AVAILABLE(ios(11.0)) {
     NSData *data = [photo fileDataRepresentation];
     UIImage *image  = [UIImage imageWithData:data];
+    UIImage *rawImage = image;
     image = [self cropImage:image usingPreviewLayer:_previewLayer];
+    NSLog(@"[30501] photo raw=%zux%zu crop=%@ out=%.0fx%.0f orient=%ld shooting=%ld duoInner=%d",
+          CGImageGetWidth(rawImage.CGImage), CGImageGetHeight(rawImage.CGImage),
+          NSStringFromCGRect([_previewLayer metadataOutputRectOfInterestForRect:_previewLayer.bounds]),
+          image.size.width, image.size.height, (long)image.imageOrientation, (long)self.shootingOrientation, self.duoInnerPosture);
     if ([self.delegate respondsToSelector:@selector(captureTool:didOutputPhoto:error:)]) {
         [self.delegate captureTool:self didOutputPhoto:image error:error];
     }else {

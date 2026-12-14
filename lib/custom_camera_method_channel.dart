@@ -24,14 +24,16 @@ class MethodChannelCustomCamera extends CustomCameraPlatform {
       int animated = 1,
       int appType = 0,
       int flashType = 0,
-      String themeColor = '#FF92C6'}) async {
+      String themeColor = '#FF92C6',
+      bool duoInnerPosture = false}) async {
     Map? map = await methodChannel.invokeMethod('takePhotoAndVideo', {
       "source_type": sourceType,
       "face_type": faceType,
       'animated': animated,
       'appType': appType,
       'flashType': flashType,
-      'theme_color': themeColor
+      'theme_color': themeColor,
+      'duo_inner_posture': duoInnerPosture
     });
     if (map != null) {
       Map<String, dynamic> muMap = {};

@@ -181,6 +181,8 @@ static NSBundle *SLCameraResourceBundle(void) {
 - (SLAvCaptureTool *)avCaptureTool {
     if (_avCaptureTool == nil) {
         _avCaptureTool = [[SLAvCaptureTool alloc] init];
+        // 30501：必须在 preview 赋值（建预览层）之前
+        _avCaptureTool.duoInnerPosture = self.duoInnerPosture;
         _avCaptureTool.preview = self.captureView;
         _avCaptureTool.delegate = self;
         // 相机锁定竖屏，videoSize 始终用竖屏尺寸(短边为宽/长边为高)，
@@ -651,6 +653,16 @@ static NSBundle *SLCameraResourceBundle(void) {
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
     if ([keyPath isEqualToString:@"shootingOrientation"]) {
         UIDeviceOrientation deviceOrientation = [change[@"new"] intValue];
+        if (self.duoInnerPosture) {
+            // 30501：内屏面板相对机身转 90°，先把机身方向换算成面板方向
+            switch (deviceOrientation) {
+                case UIDeviceOrientationLandscapeLeft: deviceOrientation = UIDeviceOrientationPortrait; break;
+                case UIDeviceOrientationPortrait: deviceOrientation = UIDeviceOrientationLandscapeRight; break;
+                case UIDeviceOrientationLandscapeRight: deviceOrientation = UIDeviceOrientationPortraitUpsideDown; break;
+                case UIDeviceOrientationPortraitUpsideDown: deviceOrientation = UIDeviceOrientationLandscapeLeft; break;
+                default: break;
+            }
+        }
         [UIView animateWithDuration:0.3 animations:^{
             switch (deviceOrientation) {
                 case UIDeviceOrientationPortrait:

@@ -59,6 +59,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak) id<SLAvCaptureToolDelegate> delegate;
 /// 摄像头初始化状态
 @property (nonatomic, assign) BOOL isIniting;
+/// 30501：Duo 内屏，预览层连接方向固定 LandscapeRight；必须在 preview 赋值（建预览层）之前设置
+@property (nonatomic, assign) BOOL duoInnerPosture;
 
 /// 同步预览层(previewLayer) frame 到 preview 视图当前 bounds，朝向/尺寸变化后调用
 - (void)updatePreviewFrame;

@@ -26,12 +26,14 @@ public class CustomCameraPlugin: NSObject, FlutterPlugin {
             let appType = dict["appType"] as? Int
             let flashType = dict["flashType"] as? Int 
             let themeColor = dict["theme_color"] as? NSString
+            let duoInnerPosture = (dict["duo_inner_posture"] as? Bool) ?? false
             
             let cameraVC = PortraitLockShotViewController()
             cameraVC.flutterResult = result
             cameraVC.sourceType = sourceType
             cameraVC.faceType = faceType
             cameraVC.appType = appType ?? 0
+            cameraVC.duoInnerPosture = duoInnerPosture
             // 必须 .overFullScreen：.fullScreen 会让下面的 FlutterViewController 走 viewDidDisappear 停帧，
             // 松手/拍完回到 Flutter 时先露出拍摄前的旧帧（聊天页）再出预览页，表现为闪一下。#28425
             // 竖屏锁不再靠相机 VC 当朝向归属者（#21580 原做法），改为临时收窄 Flutter 根 VC 的朝向，见 lockFlutterPortrait。

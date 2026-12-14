@@ -1,4 +1,5 @@
 import 'package:custom_camera/camera_model.dart';
+import 'package:custom_camera/custom_camera_method_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -46,6 +47,33 @@ void main() {
         'thumbnail_file_path': '',
       });
       expect(m.duration, isNull);
+    });
+  });
+
+  group('pickCamera duo_inner_posture 透传', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final platform = MethodChannelCustomCamera();
+    Map? captured;
+    setUp(() {
+      captured = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(platform.methodChannel, (call) async {
+        captured = call.arguments as Map;
+        return null;
+      });
+    });
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(platform.methodChannel, null);
+    });
+
+    test('默认 false', () async {
+      await platform.pickCamera();
+      expect(captured!['duo_inner_posture'], false);
+    });
+    test('传 true', () async {
+      await platform.pickCamera(duoInnerPosture: true);
+      expect(captured!['duo_inner_posture'], true);
     });
   });
 }

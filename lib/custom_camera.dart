@@ -13,14 +13,16 @@ class CustomCamera {
       int animated = 1,
       int flashType = 0,
       int appType = 0,
-      String themeColor = '#FF92C6'}) {
+      String themeColor = '#FF92C6',
+      bool duoInnerPosture = false}) {
     return CustomCameraPlatform.instance.pickCamera(
         sourceType: sourceType,
         faceType: faceType,
         animated: animated,
         appType: appType,
         flashType: flashType,
-        themeColor: themeColor);
+        themeColor: themeColor,
+        duoInnerPosture: duoInnerPosture);
   }
 
   Future<void> destory() {
