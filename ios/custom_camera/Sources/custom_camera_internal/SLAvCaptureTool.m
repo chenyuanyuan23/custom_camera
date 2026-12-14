@@ -35,6 +35,11 @@
 @end
 
 @implementation SLAvCaptureTool
+{
+    NSInteger _lastPreviewOrient; // 30501：上次写入的预览连接方向，值没变不写不打日志
+    NSInteger _lastSkipReason;    // 30501：上次 SKIP 原因，同原因只打一次
+    BOOL _gravityFlat;            // 30501：重力读数显示平放（Duo 内屏用）
+}
 
 + (instancetype)sharedAvCaptureTool {
     static SLAvCaptureTool *avCaptureTool = nil;
@@ -49,6 +54,9 @@
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _lastPreviewOrient = -1;
+        _lastSkipReason = 0;
+        _gravityFlat = NO;
         self.videoSize = CGSizeMake([UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height);
     }
     return self;
@@ -196,23 +204,57 @@
     }
     return _previewLayer;
 }
-/// 30501：仅 Duo 内屏设预览层连接方向；非 Duo 什么都不做（保持系统默认）
-- (void)applyPreviewOrientation {
-    if (!self.duoInnerPosture) {
-        return;
+/// 30501：Duo 内屏当前界面方向（只会被 duoInnerPosture 为真的路径调用，调用方先判）
+- (UIInterfaceOrientation)currentInterfaceOrientation {
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *scene = self.hostScene;
+        if (scene == nil) { scene = _preview.window.windowScene; }
+        if (scene == nil) {
+            for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) { scene = (UIWindowScene *)s; break; }
+            }
+        }
+        return scene ? scene.interfaceOrientation : UIInterfaceOrientationPortrait;
     }
-    AVCaptureConnection *conn = _previewLayer.connection;
-    if (conn == nil) {
-        NSLog(@"[30501] preview orient duoInner=1 SKIP conn=<nil>");
-        return;
-    }
-    if (!conn.isVideoOrientationSupported) {
-        NSLog(@"[30501] preview orient duoInner=1 SKIP conn=unsupported");
-        return;
-    }
-    conn.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
-    NSLog(@"[30501] preview orient duoInner=1 set=%ld", (long)conn.videoOrientation);
+    return UIApplication.sharedApplication.statusBarOrientation;
 }
+/// 30501：仅 Duo 内屏按界面方向重设预览层连接方向；非 Duo 什么都不做（保持系统默认）；值没变不写不打日志
+- (void)applyPreviewOrientation {
+    if (!self.duoInnerPosture) { return; }
+    AVCaptureConnection *conn = _previewLayer.connection;
+    if (conn == nil || !conn.isVideoOrientationSupported) {
+        NSInteger reason = (conn == nil) ? 1 : 2;
+        if (_lastSkipReason != reason) { _lastSkipReason = reason; NSLog(@"[30501] preview orient duoInner=1 SKIP conn=%@", conn == nil ? @"<nil>" : @"unsupported"); }
+        return;
+    }
+    _lastSkipReason = 0;
+    UIInterfaceOrientation iface = [self currentInterfaceOrientation];
+    AVCaptureVideoOrientation target;
+    switch (iface) {
+        case UIInterfaceOrientationLandscapeLeft:      target = AVCaptureVideoOrientationPortrait; break;
+        case UIInterfaceOrientationLandscapeRight:     target = AVCaptureVideoOrientationPortraitUpsideDown; break;
+        case UIInterfaceOrientationPortraitUpsideDown: target = AVCaptureVideoOrientationLandscapeLeft; break;
+        default:                                       target = AVCaptureVideoOrientationLandscapeRight; break; // Portrait / Unknown
+    }
+    if (conn.videoOrientation != target) { conn.videoOrientation = target; }   // 相等不写
+    if (_lastPreviewOrient != (NSInteger)target) {
+        _lastPreviewOrient = (NSInteger)target;
+        NSLog(@"[30501] preview orient duoInner=1 iface=%ld set=%ld", (long)iface, (long)target);
+    }
+}
+/// 30501：有效拍摄方向。非 Duo 原样返回 shootingOrientation；Duo 内屏平放或未读到重力时按界面反推机身方向
+- (UIDeviceOrientation)effectiveShootingOrientation {
+    UIDeviceOrientation o = self.shootingOrientation;
+    if (!self.duoInnerPosture) { return o; }
+    if (o != UIDeviceOrientationUnknown && !_gravityFlat) { return o; }
+    switch ([self currentInterfaceOrientation]) {
+        case UIInterfaceOrientationLandscapeLeft:      return UIDeviceOrientationPortrait;
+        case UIInterfaceOrientationLandscapeRight:     return UIDeviceOrientationPortraitUpsideDown;
+        case UIInterfaceOrientationPortraitUpsideDown: return UIDeviceOrientationLandscapeRight;
+        default:                                       return UIDeviceOrientationLandscapeLeft; // Portrait / Unknown
+    }
+}
+- (void)setGravityFlatValue:(BOOL)flat { _gravityFlat = flat; }
 /// <#Description#>
 - (AVAssetWriterInput *)assetWriterVideoInput {
     if (!_assetWriterVideoInput) {
@@ -299,6 +341,7 @@
         [CATransaction setDisableActions:YES];
         _previewLayer.frame = _preview.bounds;
         [CATransaction commit];
+        [self applyPreviewOrientation];
     }
 }
 - (void)setVideoZoomFactor:(CGFloat)videoZoomFactor {
@@ -394,6 +437,7 @@
     captureConnection.videoOrientation = AVCaptureVideoOrientationPortrait;
     //提交新的输入对象
     [self.session commitConfiguration];
+    _lastPreviewOrient = -1;
     [self applyPreviewOrientation];
 }
 //拍照 输出图片
@@ -409,11 +453,12 @@
     if (self.devicePosition == AVCaptureDevicePositionFront && captureConnection.supportsVideoMirroring) {
         captureConnection.videoMirrored = YES;
     }
-    if (self.shootingOrientation == UIDeviceOrientationLandscapeRight) {
+    UIDeviceOrientation eff = [self effectiveShootingOrientation];
+    if (eff == UIDeviceOrientationLandscapeRight) {
         captureConnection.videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
-    } else if (self.shootingOrientation == UIDeviceOrientationLandscapeLeft) {
+    } else if (eff == UIDeviceOrientationLandscapeLeft) {
         captureConnection.videoOrientation = AVCaptureVideoOrientationLandscapeRight;
-    } else if (self.shootingOrientation == UIDeviceOrientationPortraitUpsideDown) {
+    } else if (eff == UIDeviceOrientationPortraitUpsideDown) {
         captureConnection.videoOrientation = AVCaptureVideoOrientationPortraitUpsideDown;
     } else {
         captureConnection.videoOrientation = AVCaptureVideoOrientationPortrait;
@@ -449,11 +494,13 @@
             return;
         }
         //由于上述原因，故采用在写入输出视频时调整方向
-        if (self.shootingOrientation == UIDeviceOrientationLandscapeRight) {
+        UIDeviceOrientation eff = [self effectiveShootingOrientation];
+        if (self.duoInnerPosture) { NSLog(@"[30501] record shooting=%ld eff=%ld flat=%d", (long)self.shootingOrientation, (long)eff, _gravityFlat); }
+        if (eff == UIDeviceOrientationLandscapeRight) {
             self.assetWriterVideoInput.transform = CGAffineTransformMakeRotation(M_PI/2);
-        } else if (self.shootingOrientation == UIDeviceOrientationLandscapeLeft) {
+        } else if (eff == UIDeviceOrientationLandscapeLeft) {
             self.assetWriterVideoInput.transform = CGAffineTransformMakeRotation(-M_PI/2);
-        } else if (self.shootingOrientation == UIDeviceOrientationPortraitUpsideDown) {
+        } else if (eff == UIDeviceOrientationPortraitUpsideDown) {
             self.assetWriterVideoInput.transform = CGAffineTransformMakeRotation(M_PI);
         } else {
             self.assetWriterVideoInput.transform = CGAffineTransformMakeRotation(0);
@@ -549,6 +596,7 @@
         [self.motionManager startAccelerometerUpdatesToQueue:[NSOperationQueue currentQueue] withHandler:^(CMAccelerometerData *accelerometerData, NSError *error) {
             double x = accelerometerData.acceleration.x;
             double y = accelerometerData.acceleration.y;
+            if (weakSelf.duoInnerPosture) { [weakSelf setGravityFlatValue:(fabs(x) < 0.1 && fabs(y) < 0.1)]; }
             if ((fabs(y) + 0.1f) >= fabs(x)) {
                 if (y >= 0.1f) {
                     //                    NSLog(@"Down");
@@ -602,10 +650,10 @@
     UIImage *image  = [UIImage imageWithData:data];
     UIImage *rawImage = image;
     image = [self cropImage:image usingPreviewLayer:_previewLayer];
-    NSLog(@"[30501] photo raw=%zux%zu crop=%@ out=%.0fx%.0f orient=%ld shooting=%ld duoInner=%d",
+    NSLog(@"[30501] photo raw=%zux%zu crop=%@ out=%.0fx%.0f orient=%ld shooting=%ld duoInner=%d eff=%ld flat=%d",
           CGImageGetWidth(rawImage.CGImage), CGImageGetHeight(rawImage.CGImage),
           NSStringFromCGRect([_previewLayer metadataOutputRectOfInterestForRect:_previewLayer.bounds]),
-          image.size.width, image.size.height, (long)image.imageOrientation, (long)self.shootingOrientation, self.duoInnerPosture);
+          image.size.width, image.size.height, (long)image.imageOrientation, (long)self.shootingOrientation, self.duoInnerPosture, (long)[self effectiveShootingOrientation], _gravityFlat);
     if ([self.delegate respondsToSelector:@selector(captureTool:didOutputPhoto:error:)]) {
         [self.delegate captureTool:self didOutputPhoto:image error:error];
     }else {

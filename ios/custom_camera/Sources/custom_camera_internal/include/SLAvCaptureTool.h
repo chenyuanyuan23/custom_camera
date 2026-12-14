@@ -59,11 +59,17 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak) id<SLAvCaptureToolDelegate> delegate;
 /// 摄像头初始化状态
 @property (nonatomic, assign) BOOL isIniting;
-/// 30501：Duo 内屏，预览层连接方向固定 LandscapeRight；必须在 preview 赋值（建预览层）之前设置
+/// 30501：Duo 内屏：预览层连接方向按当前界面方向换算；必须在 preview 赋值（建预览层）之前设置
 @property (nonatomic, assign) BOOL duoInnerPosture;
 
 /// 同步预览层(previewLayer) frame 到 preview 视图当前 bounds，朝向/尺寸变化后调用
 - (void)updatePreviewFrame;
+/// 30501：VC 所在窗口场景，Duo 内屏取界面方向用（VC 布局/转向时赋值）
+@property (nonatomic, weak, nullable) UIWindowScene *hostScene API_AVAILABLE(ios(13.0));
+/// 30501：Duo 内屏平放或未读到重力时按界面反推机身方向；非 Duo 原样返回 shootingOrientation
+- (UIDeviceOrientation)effectiveShootingOrientation;
+/// 30501：Duo 内屏重设预览方向（值没变不写不打日志）；非 Duo 直接返回
+- (void)applyPreviewOrientation;
 ///启动捕获
 - (void)startRunning;
 ///结束捕获

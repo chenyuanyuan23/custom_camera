@@ -34,6 +34,7 @@ static NSBundle *SLCameraResourceBundle(void) {
     NSTimeInterval _durationOfVideo;  //录制视频的时长
     BOOL _didInitialFocus; //是否已按最终尺寸做过初始对焦
     BOOL _isTakingPhoto; //已触发拍照，防止连按（拍完会停相机，0.25 秒后才关页面）
+    id _duoOrientObserver; // 30501：Duo 内屏设备方向通知观察者（翻 180° 视图尺寸不变时的兜底）
 }
 
 
@@ -70,6 +71,15 @@ static NSBundle *SLCameraResourceBundle(void) {
     [self.avCaptureTool startRunning];
     //监听设备方向，旋转切换摄像头按钮
     [self.avCaptureTool addObserver:self forKeyPath:@"shootingOrientation" options:NSKeyValueObservingOptionNew context:nil];
+    // 30501：界面翻 180° 视图尺寸不变，布局与转向回调可能都不来，补设备方向通知（立即 + 0.7 秒后）
+    if (self.duoInnerPosture) {
+        __weak typeof(self) ws = self;
+        [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+        _duoOrientObserver = [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            [ws refreshDuoOrientation];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ws refreshDuoOrientation]; });
+        }];
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -82,6 +92,11 @@ static NSBundle *SLCameraResourceBundle(void) {
     }
     [_avCaptureTool stopRunning];
     [_avCaptureTool removeObserver:self forKeyPath:@"shootingOrientation"];
+    if (_duoOrientObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_duoOrientObserver];
+        _duoOrientObserver = nil;
+        [[UIDevice currentDevice] endGeneratingDeviceOrientationNotifications];
+    }
     [SLDelayPerform sl_cancelDelayPerform];
 }
 //- (void)viewSafeAreaInsetsDidChange {
@@ -137,6 +152,22 @@ static NSBundle *SLCameraResourceBundle(void) {
         _didInitialFocus = YES;
         [self focusAtPoint:CGPointMake(w / 2.0, h / 2.0)];
     }
+    // 30501：Duo 内屏界面方向变了要重设预览连接方向与按钮朝向；非 Duo 不进
+    if (self.duoInnerPosture) { [self refreshDuoOrientation]; }
+}
+// 30501：转向完成后重设（触发点 B）
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    if (!self.duoInnerPosture) { return; }
+    __weak typeof(self) ws = self;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) { [ws refreshDuoOrientation]; }];
+}
+// 30501：Duo 内屏重设预览方向 + 按钮朝向（值没变不写不打日志）
+- (void)refreshDuoOrientation {
+    if (!self.duoInnerPosture) { return; }
+    if (@available(iOS 13.0, *)) { _avCaptureTool.hostScene = self.view.window.windowScene; }
+    [_avCaptureTool applyPreviewOrientation];
+    [self refreshSwitchButtonRotation];
 }
 - (void)dealloc {
     _avCaptureTool.delegate = nil;
@@ -652,36 +683,68 @@ static NSBundle *SLCameraResourceBundle(void) {
 // KVO
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
     if ([keyPath isEqualToString:@"shootingOrientation"]) {
-        UIDeviceOrientation deviceOrientation = [change[@"new"] intValue];
-        if (self.duoInnerPosture) {
-            // 30501：内屏面板相对机身转 90°，先把机身方向换算成面板方向
-            switch (deviceOrientation) {
-                case UIDeviceOrientationLandscapeLeft: deviceOrientation = UIDeviceOrientationPortrait; break;
-                case UIDeviceOrientationPortrait: deviceOrientation = UIDeviceOrientationLandscapeRight; break;
-                case UIDeviceOrientationLandscapeRight: deviceOrientation = UIDeviceOrientationPortraitUpsideDown; break;
-                case UIDeviceOrientationPortraitUpsideDown: deviceOrientation = UIDeviceOrientationLandscapeLeft; break;
-                default: break;
-            }
-        }
-        [UIView animateWithDuration:0.3 animations:^{
-            switch (deviceOrientation) {
-                case UIDeviceOrientationPortrait:
-                    self.switchCameraBtn.transform = CGAffineTransformMakeRotation(0);
-                    break;
-                case UIDeviceOrientationLandscapeLeft:
-                    self.switchCameraBtn.transform = CGAffineTransformMakeRotation(M_PI/2.0);
-                    break;
-                case UIDeviceOrientationLandscapeRight:
-                    self.switchCameraBtn.transform = CGAffineTransformMakeRotation(-M_PI/2.0);
-                    break;
-                case UIDeviceOrientationPortraitUpsideDown:
-                    self.switchCameraBtn.transform = CGAffineTransformMakeRotation(-M_PI);
-                    break;
-                default:
-                    break;
-            }
-        }];
+        [self refreshSwitchButtonRotation];
     }
+}
+// 30501：切镜头按钮按有效拍摄方向旋转（原 KVO 内逻辑抽出；KVO、布局、转向完成都调）
+- (void)refreshSwitchButtonRotation {
+    UIDeviceOrientation deviceOrientation = [_avCaptureTool effectiveShootingOrientation];
+    if (self.duoInnerPosture) {
+        UIInterfaceOrientation iface = UIInterfaceOrientationPortrait;
+        if (@available(iOS 13.0, *)) {
+            iface = self.view.window.windowScene ? self.view.window.windowScene.interfaceOrientation : UIInterfaceOrientationPortrait;
+        }
+        // 把机身方向换算成面板（界面）方向
+        switch (iface) {
+            case UIInterfaceOrientationLandscapeLeft:
+                break;
+            case UIInterfaceOrientationLandscapeRight:
+                switch (deviceOrientation) {
+                    case UIDeviceOrientationPortrait: deviceOrientation = UIDeviceOrientationPortraitUpsideDown; break;
+                    case UIDeviceOrientationPortraitUpsideDown: deviceOrientation = UIDeviceOrientationPortrait; break;
+                    case UIDeviceOrientationLandscapeLeft: deviceOrientation = UIDeviceOrientationLandscapeRight; break;
+                    case UIDeviceOrientationLandscapeRight: deviceOrientation = UIDeviceOrientationLandscapeLeft; break;
+                    default: break;
+                }
+                break;
+            case UIInterfaceOrientationPortraitUpsideDown:
+                switch (deviceOrientation) {
+                    case UIDeviceOrientationLandscapeLeft: deviceOrientation = UIDeviceOrientationPortraitUpsideDown; break;
+                    case UIDeviceOrientationPortrait: deviceOrientation = UIDeviceOrientationLandscapeLeft; break;
+                    case UIDeviceOrientationLandscapeRight: deviceOrientation = UIDeviceOrientationPortrait; break;
+                    case UIDeviceOrientationPortraitUpsideDown: deviceOrientation = UIDeviceOrientationLandscapeRight; break;
+                    default: break;
+                }
+                break;
+            default: // Portrait / Unknown：内屏面板相对机身转 90°
+                switch (deviceOrientation) {
+                    case UIDeviceOrientationLandscapeLeft: deviceOrientation = UIDeviceOrientationPortrait; break;
+                    case UIDeviceOrientationPortrait: deviceOrientation = UIDeviceOrientationLandscapeRight; break;
+                    case UIDeviceOrientationLandscapeRight: deviceOrientation = UIDeviceOrientationPortraitUpsideDown; break;
+                    case UIDeviceOrientationPortraitUpsideDown: deviceOrientation = UIDeviceOrientationLandscapeLeft; break;
+                    default: break;
+                }
+                break;
+        }
+    }
+    [UIView animateWithDuration:0.3 animations:^{
+        switch (deviceOrientation) {
+            case UIDeviceOrientationPortrait:
+                self.switchCameraBtn.transform = CGAffineTransformMakeRotation(0);
+                break;
+            case UIDeviceOrientationLandscapeLeft:
+                self.switchCameraBtn.transform = CGAffineTransformMakeRotation(M_PI/2.0);
+                break;
+            case UIDeviceOrientationLandscapeRight:
+                self.switchCameraBtn.transform = CGAffineTransformMakeRotation(-M_PI/2.0);
+                break;
+            case UIDeviceOrientationPortraitUpsideDown:
+                self.switchCameraBtn.transform = CGAffineTransformMakeRotation(-M_PI);
+                break;
+            default:
+                break;
+        }
+    }];
 }
 
 #pragma mark - SLAvCaptureToolDelegate  图片、音视频输出代理
