@@ -75,5 +75,13 @@ void main() {
       await platform.pickCamera(duoInnerPosture: true);
       expect(captured!['duo_inner_posture'], true);
     });
+    test('duo_device 默认 false', () async {
+      await platform.pickCamera();
+      expect(captured!['duo_device'], false);
+    });
+    test('duo_device 传 true', () async {
+      await platform.pickCamera(duoDevice: true);
+      expect(captured!['duo_device'], true);
+    });
   });
 }

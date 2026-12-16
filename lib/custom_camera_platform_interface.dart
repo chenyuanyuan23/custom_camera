@@ -35,7 +35,8 @@ abstract class CustomCameraPlatform extends PlatformInterface {
       int appType = 0,
       int flashType = 0,
       String themeColor = '#FF92C6',
-      bool duoInnerPosture = false}) {
+      bool duoInnerPosture = false,
+      bool duoDevice = false}) {
     throw UnimplementedError('pickCamera() has not been implemented.');
   }
 

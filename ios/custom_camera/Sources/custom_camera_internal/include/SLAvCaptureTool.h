@@ -16,6 +16,14 @@ typedef NS_ENUM(NSUInteger, SLAvCaptureType) {
     SLAvCaptureTypeAudio
 };
 
+/// 30501：铰链状态（数值与 SDK UIHinge.h 相同，但不直接存 SDK 原值）
+typedef NS_ENUM(NSInteger, SLDuoHingeState) {
+    SLDuoHingeUnknown = 0,
+    SLDuoHingeClosed = 1,
+    SLDuoHingePartiallyOpen = 2,
+    SLDuoHingeFullyOpen = 3
+};
+
 @class SLAvCaptureTool;
 /// 捕获工具输出代理
 @protocol SLAvCaptureToolDelegate <NSObject>
@@ -61,6 +69,19 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL isIniting;
 /// 30501：Duo 内屏：预览层连接方向按当前界面方向换算；必须在 preview 赋值（建预览层）之前设置
 @property (nonatomic, assign) BOOL duoInnerPosture;
+
+/// 30501：Duo 设备（内外屏都算）；必须在 preview 赋值（建预览层）之前设置
+@property (nonatomic, assign) BOOL duoDevice;
+/// 30501：铰链状态，初值 Unknown，由 VC 铰链回调写
+@property (nonatomic, assign) SLDuoHingeState duoHingeState;
+/// 30501：分割区未决时延迟重查走页面层刷新，由 VC 设置
+@property (nonatomic, copy, nullable) void (^duoRecheckHandler)(void);
+/// 30501：Duo 设备现算当前是否内屏（主线程）；判不出保持上次确认值，首次用提示值
+- (BOOL)duoInnerNow;
+/// 30501：最近一次确认的内屏姿态缓存（只读，不碰 UIKit）
+@property (nonatomic, readonly) BOOL duoInnerCached;
+/// 30501：重置分割区未决重查计数（非 recheck 来源的触发先调）
+- (void)resetDuoRecheck;
 
 /// 同步预览层(previewLayer) frame 到 preview 视图当前 bounds，朝向/尺寸变化后调用
 - (void)updatePreviewFrame;

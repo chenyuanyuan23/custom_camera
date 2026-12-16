@@ -39,6 +39,13 @@
     NSInteger _lastPreviewOrient; // 30501：上次写入的预览连接方向，值没变不写不打日志
     NSInteger _lastSkipReason;    // 30501：上次 SKIP 原因，同原因只打一次
     BOOL _gravityFlat;            // 30501：重力读数显示平放（Duo 内屏用）
+    BOOL _duoInnerCached;         // 30501：最近一次确认的内屏姿态（首次=提示值；只在判出确定值时覆盖）
+    BOOL _duoPostureResolved;     // 30501：已用提示值初始化过缓存
+    BOOL _duoTouchedPreview;      // 30501：内屏分支写过预览连接方向（回外屏要写回 Portrait 的前提）
+    NSInteger _lastInnerLog;      // 30501：上次打日志时的内屏值，值或来源没变不重复打
+    NSString *_lastInnerSrc;      // 30501：上次打日志时的判据来源
+    NSInteger _divRetry;          // 30501：分割区未决已重查次数（上限 40，间隔 0.05s）
+    BOOL _divRetryPending;        // 30501：已有一次延迟重查在排队
 }
 
 + (instancetype)sharedAvCaptureTool {
@@ -57,6 +64,14 @@
         _lastPreviewOrient = -1;
         _lastSkipReason = 0;
         _gravityFlat = NO;
+        _duoInnerCached = NO;
+        _duoPostureResolved = NO;
+        _duoTouchedPreview = NO;
+        _lastInnerLog = -1;
+        _lastInnerSrc = nil;
+        _divRetry = 0;
+        _divRetryPending = NO;
+        _duoHingeState = SLDuoHingeUnknown;
         self.videoSize = CGSizeMake([UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height);
     }
     return self;
@@ -204,7 +219,7 @@
     }
     return _previewLayer;
 }
-/// 30501：Duo 内屏当前界面方向（只会被 duoInnerPosture 为真的路径调用，调用方先判）
+/// 30501：Duo 设备且现算为内屏时才调用（调用方先判）
 - (UIInterfaceOrientation)currentInterfaceOrientation {
     if (@available(iOS 13.0, *)) {
         UIWindowScene *scene = self.hostScene;
@@ -218,16 +233,136 @@
     }
     return UIApplication.sharedApplication.statusBarOrientation;
 }
-/// 30501：仅 Duo 内屏按界面方向重设预览层连接方向；非 Duo 什么都不做（保持系统默认）；值没变不写不打日志
+/// 30501：重置分割区未决重查计数（非 recheck 来源的触发先调）
+- (void)resetDuoRecheck { _divRetry = 0; }
+/// 30501：分割区/铰链未决时 0.05s 后走页面层重查（最多 40 次），用完打一行日志不静默
+- (void)scheduleDuoRecheckWithSrc:(NSString *)src hinge:(NSInteger)hinge win:(CGSize)win {
+    if (_divRetryPending) { return; }
+    if (_divRetry >= 40) {
+        if (_divRetry == 40) {   // 每轮只打一次
+            _divRetry = 41;
+            NSLog(@"[30501] duo posture recheck exhausted src=%@ hinge=%ld win=%.0fx%.0f", src, (long)hinge, win.width, win.height);
+        }
+        return;
+    }
+    _divRetryPending = YES;
+    _divRetry++;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SLAvCaptureTool *strongSelf = ws;
+        if (!strongSelf) { return; }
+        strongSelf->_divRetryPending = NO;
+        if (strongSelf.duoRecheckHandler) { strongSelf.duoRecheckHandler(); }
+        else { [strongSelf applyPreviewOrientation]; }
+    });
+}
+/// 30501：Duo 设备现算当前是否内屏（与 ios_fold_layout.dart expandedFor + spansMiddleOf 同语义）；主线程。
+/// 判出确定值才覆盖缓存；判不出（窗口未挂、铰链 Unknown/未回调、展开中分割区未到）沿用提示值或上次确认值，绝不当外屏。
+- (BOOL)duoInnerNow {
+    if (!self.duoDevice) { _duoInnerCached = NO; return NO; }
+    if (!_duoPostureResolved) { _duoInnerCached = self.duoInnerPosture; _duoPostureResolved = YES; }
+    NSString *src = @"hint";
+    NSUInteger divCount = 0;
+    CGRect firstRect = CGRectNull;
+    CGSize win = CGSizeZero;
+    NSInteger hinge = (NSInteger)self.duoHingeState;
+    BOOL decided = NO;
+    BOOL value = _duoInnerCached;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+    if (@available(iOS 27.1, *)) {
+        UIView *v = _preview;
+        win = v.window ? v.window.bounds.size : CGSizeZero;
+        if (win.width <= 0 || win.height <= 0) {
+            src = @"nowin";
+        } else {
+            BOOL closed = (self.duoHingeState == SLDuoHingeClosed);
+            CGFloat shortSide = MIN(win.width, win.height);
+            CGFloat longSide = MAX(win.width, win.height);
+            if (shortSide / longSide < 0.65) {
+                if (closed) { decided = YES; value = NO; src = @"ratio"; }
+                else { src = @"ratio_pending"; }
+            } else {
+                NSArray<UIViewReservedRegion *> *divs = [v reservedRegionsOfKind:UIViewReservedRegionKind.divisionRegionKind
+                                                                          options:UIViewReservedRegionQueryOptionsIncludeInactive];
+                divCount = divs.count;
+                if (divCount > 0) {
+                    firstRect = divs.firstObject.frame;
+                    BOOL spans = NO;
+                    for (UIViewReservedRegion *region in divs) {
+                        if ([self rect:region.frame spansMiddleOfSize:win]) { spans = YES; break; }
+                    }
+                    if (spans) { decided = YES; value = YES; src = @"div"; }
+                    else if (closed) { decided = YES; value = NO; src = @"div"; }
+                    else { src = @"div_pending"; }
+                } else {
+                    switch (self.duoHingeState) {
+                        case SLDuoHingeClosed: decided = YES; value = NO; src = @"nodiv"; break;
+                        case SLDuoHingePartiallyOpen:
+                        case SLDuoHingeFullyOpen: src = @"pending"; break;
+                        default: src = @"unknown"; break;
+                    }
+                }
+            }
+        }
+    } else {
+        src = @"nosdk";
+    }
+#else
+    src = @"nosdk";
+#endif
+    if (decided) {
+        _duoInnerCached = value;
+        _divRetry = 0;
+    } else if (![src isEqualToString:@"nosdk"] && ![src isEqualToString:@"hint"]) {
+        [self scheduleDuoRecheckWithSrc:src hinge:hinge win:win];
+    }
+    if (_lastInnerLog != (NSInteger)_duoInnerCached || ![_lastInnerSrc isEqualToString:src]) {
+        _lastInnerLog = (NSInteger)_duoInnerCached;
+        _lastInnerSrc = src;
+        if (divCount > 0) {
+            NSLog(@"[30501] duo posture inner=%d src=%@ div=%lu hinge=%ld win=%.0fx%.0f hint=%d rect=%@",
+                  _duoInnerCached, src, (unsigned long)divCount, (long)hinge, win.width, win.height, self.duoInnerPosture, NSStringFromCGRect(firstRect));
+        } else {
+            NSLog(@"[30501] duo posture inner=%d src=%@ div=%lu hinge=%ld win=%.0fx%.0f hint=%d",
+                  _duoInnerCached, src, (unsigned long)divCount, (long)hinge, win.width, win.height, self.duoInnerPosture);
+        }
+    }
+    return _duoInnerCached;
+}
+/// 30501：分割区矩形是否在窗口内且跨中线（照 ios_fold_layout.dart spansMiddleOf / _rectWithinSize，容差 1）
+- (BOOL)rect:(CGRect)r spansMiddleOfSize:(CGSize)size {
+    const CGFloat tol = 1.0;
+    CGFloat minX = CGRectGetMinX(r), minY = CGRectGetMinY(r), maxX = CGRectGetMaxX(r), maxY = CGRectGetMaxY(r);
+    if (!(minX >= -tol && minY >= -tol && maxX <= size.width + tol && maxY <= size.height + tol)) { return NO; }
+    CGFloat w = CGRectGetWidth(r), h = CGRectGetHeight(r);
+    BOOL vertical = h >= size.height * 0.5 && w <= size.width * 0.25
+        && minX >= size.width * 0.2 - tol && size.width - maxX >= size.width * 0.2 - tol;
+    if (vertical) { return YES; }
+    BOOL horizontal = w >= size.width * 0.5 && h <= size.height * 0.25
+        && minY >= size.height * 0.1 - tol && size.height - maxY >= size.height * 0.1 - tol;
+    return horizontal;
+}
+/// 30501：仅 Duo 设备：内屏按界面方向换算；回外屏且换算过则写回 Portrait；判不出保持上次；非 Duo 不做；值没变不写不打日志
 - (void)applyPreviewOrientation {
-    if (!self.duoInnerPosture) { return; }
+    if (!self.duoDevice) { return; }
+    BOOL inner = [self duoInnerNow];
+    if (!inner && !_duoTouchedPreview) { return; }
     AVCaptureConnection *conn = _previewLayer.connection;
     if (conn == nil || !conn.isVideoOrientationSupported) {
         NSInteger reason = (conn == nil) ? 1 : 2;
-        if (_lastSkipReason != reason) { _lastSkipReason = reason; NSLog(@"[30501] preview orient duoInner=1 SKIP conn=%@", conn == nil ? @"<nil>" : @"unsupported"); }
+        if (_lastSkipReason != reason) { _lastSkipReason = reason; NSLog(@"[30501] preview orient duoInner=%d SKIP conn=%@", inner, conn == nil ? @"<nil>" : @"unsupported"); }
         return;
     }
     _lastSkipReason = 0;
+    if (!inner) {
+        AVCaptureVideoOrientation back = AVCaptureVideoOrientationPortrait;
+        if (conn.videoOrientation != back) { conn.videoOrientation = back; }   // 相等不写
+        if (_lastPreviewOrient != (NSInteger)back) {
+            _lastPreviewOrient = (NSInteger)back;
+            NSLog(@"[30501] preview orient duoInner=0 restore set=%ld", (long)back);
+        }
+        return;
+    }
     UIInterfaceOrientation iface = [self currentInterfaceOrientation];
     AVCaptureVideoOrientation target;
     switch (iface) {
@@ -237,15 +372,16 @@
         default:                                       target = AVCaptureVideoOrientationLandscapeRight; break; // Portrait / Unknown
     }
     if (conn.videoOrientation != target) { conn.videoOrientation = target; }   // 相等不写
+    _duoTouchedPreview = YES;
     if (_lastPreviewOrient != (NSInteger)target) {
         _lastPreviewOrient = (NSInteger)target;
         NSLog(@"[30501] preview orient duoInner=1 iface=%ld set=%ld", (long)iface, (long)target);
     }
 }
-/// 30501：有效拍摄方向。非 Duo 原样返回 shootingOrientation；Duo 内屏平放或未读到重力时按界面反推机身方向
+/// 30501：有效拍摄方向。非 Duo 原样返回 shootingOrientation；Duo 内屏（读缓存，不碰 UIKit）平放或未读到重力时按界面反推机身方向
 - (UIDeviceOrientation)effectiveShootingOrientation {
     UIDeviceOrientation o = self.shootingOrientation;
-    if (!self.duoInnerPosture) { return o; }
+    if (!self.duoDevice || !_duoInnerCached) { return o; }
     if (o != UIDeviceOrientationUnknown && !_gravityFlat) { return o; }
     switch ([self currentInterfaceOrientation]) {
         case UIInterfaceOrientationLandscapeLeft:      return UIDeviceOrientationPortrait;
@@ -495,7 +631,7 @@
         }
         //由于上述原因，故采用在写入输出视频时调整方向
         UIDeviceOrientation eff = [self effectiveShootingOrientation];
-        if (self.duoInnerPosture) { NSLog(@"[30501] record shooting=%ld eff=%ld flat=%d", (long)self.shootingOrientation, (long)eff, _gravityFlat); }
+        if (self.duoDevice) { NSLog(@"[30501] record shooting=%ld eff=%ld flat=%d", (long)self.shootingOrientation, (long)eff, _gravityFlat); }
         if (eff == UIDeviceOrientationLandscapeRight) {
             self.assetWriterVideoInput.transform = CGAffineTransformMakeRotation(M_PI/2);
         } else if (eff == UIDeviceOrientationLandscapeLeft) {
@@ -596,7 +732,7 @@
         [self.motionManager startAccelerometerUpdatesToQueue:[NSOperationQueue currentQueue] withHandler:^(CMAccelerometerData *accelerometerData, NSError *error) {
             double x = accelerometerData.acceleration.x;
             double y = accelerometerData.acceleration.y;
-            if (weakSelf.duoInnerPosture) { [weakSelf setGravityFlatValue:(fabs(x) < 0.1 && fabs(y) < 0.1)]; }
+            if (weakSelf.duoDevice) { [weakSelf setGravityFlatValue:(fabs(x) < 0.1 && fabs(y) < 0.1)]; }
             if ((fabs(y) + 0.1f) >= fabs(x)) {
                 if (y >= 0.1f) {
                     //                    NSLog(@"Down");
@@ -653,7 +789,7 @@
     NSLog(@"[30501] photo raw=%zux%zu crop=%@ out=%.0fx%.0f orient=%ld shooting=%ld duoInner=%d eff=%ld flat=%d",
           CGImageGetWidth(rawImage.CGImage), CGImageGetHeight(rawImage.CGImage),
           NSStringFromCGRect([_previewLayer metadataOutputRectOfInterestForRect:_previewLayer.bounds]),
-          image.size.width, image.size.height, (long)image.imageOrientation, (long)self.shootingOrientation, self.duoInnerPosture, (long)[self effectiveShootingOrientation], _gravityFlat);
+          image.size.width, image.size.height, (long)image.imageOrientation, (long)self.shootingOrientation, _duoInnerCached, (long)[self effectiveShootingOrientation], _gravityFlat);
     if ([self.delegate respondsToSelector:@selector(captureTool:didOutputPhoto:error:)]) {
         [self.delegate captureTool:self didOutputPhoto:image error:error];
     }else {

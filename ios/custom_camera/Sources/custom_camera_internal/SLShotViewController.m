@@ -34,7 +34,9 @@ static NSBundle *SLCameraResourceBundle(void) {
     NSTimeInterval _durationOfVideo;  //录制视频的时长
     BOOL _didInitialFocus; //是否已按最终尺寸做过初始对焦
     BOOL _isTakingPhoto; //已触发拍照，防止连按（拍完会停相机，0.25 秒后才关页面）
-    id _duoOrientObserver; // 30501：Duo 内屏设备方向通知观察者（翻 180° 视图尺寸不变时的兜底）
+    id _duoOrientObserver; // 30501：Duo 设备方向通知观察者（翻 180° 视图尺寸不变时的兜底）
+    id _duoHingeInteraction; // 30501：UIHingeInteraction（iOS 27.1+），铰链状态变化时重算内外屏；声明为 id 避开部署版本的版本保护告警
+    NSInteger _duoLastRefreshIface; // 30501：上次 refresh 日志时的界面方向，变了才打
 }
 
 
@@ -71,15 +73,48 @@ static NSBundle *SLCameraResourceBundle(void) {
     [self.avCaptureTool startRunning];
     //监听设备方向，旋转切换摄像头按钮
     [self.avCaptureTool addObserver:self forKeyPath:@"shootingOrientation" options:NSKeyValueObservingOptionNew context:nil];
-    // 30501：界面翻 180° 视图尺寸不变，布局与转向回调可能都不来，补设备方向通知（立即 + 0.7 秒后）
-    if (self.duoInnerPosture) {
+    // 30501：Duo 设备（内外屏都注册，开合后要重算）。界面翻 180° 视图尺寸不变，布局与转向回调可能都不来，补设备方向通知（立即 + 0.7 秒后）
+    if (self.duoDevice) {
         __weak typeof(self) ws = self;
+        _duoLastRefreshIface = -1;
         [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
         _duoOrientObserver = [[NSNotificationCenter defaultCenter] addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
-            [ws refreshDuoOrientation];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ws refreshDuoOrientation]; });
+            [ws refreshDuoOrientation:@"devnotify"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [ws refreshDuoOrientation:@"devnotify2"]; });
         }];
+        // 30501：铰链回调作开合触发点（照 ios/Runner/LiveFoldLayoutPlugin.m installHingeInteractionIfAvailable）
+        [self installDuoHingeInteraction];
+        _avCaptureTool.duoRecheckHandler = ^{ [ws refreshDuoOrientation:@"recheck"]; };
     }
+}
+- (void)installDuoHingeInteraction {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+    if (@available(iOS 27.1, *)) {
+        __weak typeof(self) ws = self;
+        UIHingeInteraction *hi = [[UIHingeInteraction alloc] initWithUpdateHandler:^(UIHingeInteraction *interaction, UIHingeInteractionUpdate *update) {
+            SLShotViewController *strongSelf = ws;
+            if (!strongSelf || interaction != strongSelf->_duoHingeInteraction) { return; }
+            SLDuoHingeState state = SLDuoHingeUnknown;
+            UIHinge *hinge = update.hinge;
+            if (hinge) {
+                switch (hinge.status) {
+                    case UIHingeStatusClosed: state = SLDuoHingeClosed; break;
+                    case UIHingeStatusPartiallyOpen: state = SLDuoHingePartiallyOpen; break;
+                    case UIHingeStatusFullyOpen: state = SLDuoHingeFullyOpen; break;
+                    case UIHingeStatusUnknown:
+                    default: state = SLDuoHingeUnknown; break;
+                }
+            }
+            if (strongSelf->_avCaptureTool.duoHingeState != state) {
+                strongSelf->_avCaptureTool.duoHingeState = state;
+                NSLog(@"[30501] hinge state=%ld", (long)state);
+            }
+            [strongSelf refreshDuoOrientation:@"hinge"];
+        }];
+        _duoHingeInteraction = hi;
+        [self.view addInteraction:hi];
+    }
+#endif
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -97,6 +132,13 @@ static NSBundle *SLCameraResourceBundle(void) {
         _duoOrientObserver = nil;
         [[UIDevice currentDevice] endGeneratingDeviceOrientationNotifications];
     }
+    _avCaptureTool.duoRecheckHandler = nil;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+    if (@available(iOS 27.1, *)) {
+        if (_duoHingeInteraction) { [self.view removeInteraction:(UIHingeInteraction *)_duoHingeInteraction]; }
+    }
+#endif
+    _duoHingeInteraction = nil;
     [SLDelayPerform sl_cancelDelayPerform];
 }
 //- (void)viewSafeAreaInsetsDidChange {
@@ -152,21 +194,28 @@ static NSBundle *SLCameraResourceBundle(void) {
         _didInitialFocus = YES;
         [self focusAtPoint:CGPointMake(w / 2.0, h / 2.0)];
     }
-    // 30501：Duo 内屏界面方向变了要重设预览连接方向与按钮朝向；非 Duo 不进
-    if (self.duoInnerPosture) { [self refreshDuoOrientation]; }
+    // 30501：Duo 设备每次布局现算内外屏；非 Duo 不进
+    if (self.duoDevice) { [self refreshDuoOrientation:@"layout"]; }
 }
 // 30501：转向完成后重设（触发点 B）
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    if (!self.duoInnerPosture) { return; }
+    if (!self.duoDevice) { return; }
     __weak typeof(self) ws = self;
-    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) { [ws refreshDuoOrientation]; }];
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) { [ws refreshDuoOrientation:@"transition"]; }];
 }
-// 30501：Duo 内屏重设预览方向 + 按钮朝向（值没变不写不打日志）
-- (void)refreshDuoOrientation {
-    if (!self.duoInnerPosture) { return; }
+// 30501：Duo 设备重算内外屏、重设预览方向 + 按钮朝向（值没变不写）；src 为触发来源
+- (void)refreshDuoOrientation:(NSString *)src {
+    if (!self.duoDevice) { return; }
+    if (![src isEqualToString:@"recheck"]) { [_avCaptureTool resetDuoRecheck]; }
     if (@available(iOS 13.0, *)) { _avCaptureTool.hostScene = self.view.window.windowScene; }
     [_avCaptureTool applyPreviewOrientation];
+    NSInteger iface = (NSInteger)UIInterfaceOrientationPortrait;
+    if (@available(iOS 13.0, *)) { iface = self.view.window.windowScene ? self.view.window.windowScene.interfaceOrientation : UIInterfaceOrientationPortrait; }
+    if (iface != _duoLastRefreshIface) {
+        _duoLastRefreshIface = iface;
+        NSLog(@"[30501] refresh src=%@ iface=%ld inner=%d", src, (long)iface, _avCaptureTool.duoInnerCached);
+    }
     [self refreshSwitchButtonRotation];
 }
 - (void)dealloc {
@@ -214,6 +263,7 @@ static NSBundle *SLCameraResourceBundle(void) {
         _avCaptureTool = [[SLAvCaptureTool alloc] init];
         // 30501：必须在 preview 赋值（建预览层）之前
         _avCaptureTool.duoInnerPosture = self.duoInnerPosture;
+        _avCaptureTool.duoDevice = self.duoDevice;
         _avCaptureTool.preview = self.captureView;
         _avCaptureTool.delegate = self;
         // 相机锁定竖屏，videoSize 始终用竖屏尺寸(短边为宽/长边为高)，
@@ -689,7 +739,7 @@ static NSBundle *SLCameraResourceBundle(void) {
 // 30501：切镜头按钮按有效拍摄方向旋转（原 KVO 内逻辑抽出；KVO、布局、转向完成都调）
 - (void)refreshSwitchButtonRotation {
     UIDeviceOrientation deviceOrientation = [_avCaptureTool effectiveShootingOrientation];
-    if (self.duoInnerPosture) {
+    if (_avCaptureTool.duoInnerCached) {
         UIInterfaceOrientation iface = UIInterfaceOrientationPortrait;
         if (@available(iOS 13.0, *)) {
             iface = self.view.window.windowScene ? self.view.window.windowScene.interfaceOrientation : UIInterfaceOrientationPortrait;
